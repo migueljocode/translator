@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+import argparse
+import colorsys
+import importlib.util
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+
+# ── paths ──────────────────────────────────────────────────────────────────
+
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+HOME = Path(os.environ.get("TRANSLATOR_HOME") or DATA / "translator")
+MODELS_DIR = HOME / "models"
+VENV = HOME / "venv"
+
+# ── environment bootstrap ──────────────────────────────────────────────────
+
+REQUIRED = ("textual", "ctranslate2", "transformers", "sentencepiece", "huggingface_hub")
+
+
+def create_venv() -> None:
+    print(f"Creating environment in {VENV}...", flush=True)
+    VENV.parent.mkdir(parents=True, exist_ok=True)
+    command = (
+        ["uv", "venv", "--python", "3.12", str(VENV)]
+        if shutil.which("uv")
+        else [sys.executable, "-m", "venv", str(VENV)]
+    )
+    subprocess.run(command, check=True)
+
+
+def ensure_env() -> None:
+    python = VENV / "bin" / "python"
+    if sys.prefix != str(VENV):
+        if not python.exists():
+            create_venv()
+        os.execv(python, [str(python), *sys.argv])
+    if not (missing := [m for m in REQUIRED if importlib.util.find_spec(m) is None]):
+        return
+    print(f"Installing missing packages: {', '.join(missing)}...", flush=True)
+    installer = (
+        ["uv", "pip", "install", "--python", sys.executable]
+        if shutil.which("uv")
+        else [sys.executable, "-m", "pip", "install"]
+    )
+    subprocess.run([*installer, *missing], check=True)
+
+
+ensure_env()
+
+from rich.segment import Segment
+from rich.table import Table
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, VerticalScroll
+from textual.events import Resize
+from textual.message import Message
+from textual.strip import Strip
+from textual.widgets import Static, TextArea
+
+# ── models ─────────────────────────────────────────────────────────────────
+
+MODELS = {
+    "600m": ("nllb-600m-ct2", "JustFrederik/nllb-200-distilled-600M-ct2-int8"),
+    "1.3b": ("nllb-1.3b-ct2", "JustFrederik/nllb-200-distilled-1.3B-ct2-int8"),
+    "3.3b": ("nllb-3.3b-ct2", "KomorebiAI/nllb-200-3.3B-int8-ct2"),
+}
+MODELS = {key: (str(MODELS_DIR / name), repo) for key, (name, repo) in MODELS.items()}
+TOKENIZER_REPO = "facebook/nllb-200-distilled-600M"
+TOKENIZER_PATTERNS = ["tokenizer*", "special_tokens_map.json", "sentencepiece.bpe.model"]
+
+
+def human(size: int | None) -> str:
+    if size is None:
+        return "unknown"
+    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
+
+
+def installed(path: str) -> bool:
+    return (Path(path) / "model.bin").exists()
+
+
+def local_size(path: str) -> int:
+    return sum(f.stat().st_size for f in Path(path).rglob("*") if f.is_file())
+
+
+def remote_size(repo: str) -> int | None:
+    try:
+        from huggingface_hub import HfApi
+
+        return sum(f.size or 0 for f in HfApi().model_info(repo, files_metadata=True).siblings)
+    except Exception:
+        return None
+
+
+def show_models() -> None:
+    print(f"{'KEY':<6}{'STATUS':<15}{'SIZE':>10}  DIR  <-  SOURCE")
+    for key, (path, repo) in MODELS.items():
+        status, size = ("installed", local_size(path)) if installed(path) else ("not installed", remote_size(repo))
+        print(f"{key:<6}{status:<15}{human(size):>10}  {path}  <-  {repo}")
+
+
+def ensure_model(key: str, yes: bool = False) -> str:
+    path, repo = MODELS[key]
+    if installed(path):
+        return path
+    size = remote_size(repo)
+    if not yes:
+        if not sys.stdin.isatty():
+            sys.exit(f"Model '{key}' is not installed. Re-run with --yes to download it.")
+        answer = input(
+            f"Model '{key}' is not installed.\n"
+            f"  Source: {repo}\n"
+            f"  Size:   {human(size)} (plus tokenizer)\n"
+            f"  Target: {path}\n"
+            "Download now? [Y/n] "
+        )
+        if answer.strip().lower() in ("n", "no"):
+            sys.exit("Cancelled.")
+    Path(path).mkdir(parents=True, exist_ok=True)
+    if size and shutil.disk_usage(path).free < size * 1.1:
+        sys.exit(f"Not enough free disk space for {human(size)}.")
+
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(repo, local_dir=path)
+    if not (Path(path) / "tokenizer.json").exists():
+        snapshot_download(TOKENIZER_REPO, local_dir=path, allow_patterns=TOKENIZER_PATTERNS)
+    return path
+
+# ── theme ──────────────────────────────────────────────────────────────────
+
+GLYPHS = {
+    "N": ("███╗   ██╗", "████╗  ██║", "██╔██╗ ██║", "██║╚██╗██║", "██║ ╚████║", "╚═╝  ╚═══╝"),
+    "L": ("██╗     ", "██║     ", "██║     ", "██║     ", "███████╗", "╚══════╝"),
+    "T": ("████████╗", "╚══██╔══╝", "   ██║   ", "   ██║   ", "   ██║   ", "   ╚═╝   "),
+    "R": ("██████╗ ", "██╔══██╗", "██████╔╝", "██╔══██╗", "██║  ██║", "╚═╝  ╚═╝"),
+    "A": (" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"),
+    "S": ("███████╗", "██╔════╝", "███████╗", "╚════██║", "███████║", "╚══════╝"),
+    "O": (" ██████╗ ", "██╔═══██╗", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "),
+}
+LOGO = ["".join(GLYPHS[c][row] for c in "TRANSLATOR") for row in range(6)]
+
+
+def shade(phase: float, value: float = 1.0) -> str:
+    r, g, b = colorsys.hsv_to_rgb(0.5 + 0.2 * math.sin(phase), 0.8, value)
+    return f"#{int(r * 255):02x}{int(g * 255):02x}{int(b * 255):02x}"
+
+
+def logo(frame: int) -> Text:
+    text = Text(no_wrap=True)
+    for y, line in enumerate(LOGO):
+        for x, ch in enumerate(line):
+            text.append(ch, None if ch == " " else shade(x * 0.2 - frame * 0.12, 1 - y * 0.04 if ch == "█" else 0.5))
+        text.append("\n" if y < len(LOGO) - 1 else "")
+    return text
+
+# ── translation engine ─────────────────────────────────────────────────────
+
+MODEL = "nllb-3.3b-ct2"
+LOG: Path | None = None
+LANGS = {"en": "eng_Latn", "fa": "pes_Arab", "tr": "tur_Latn", "tk": "tuk_Latn"}
+ARABIC_SCRIPT = re.compile(r"[\u0600-\u06FF]")
+PREFIX = re.compile(r"(\w+)>(\w+):\s*(.+)", re.S)
+
+STAGES = ("Importing runtime", "Loading tokenizer", "Loading model")
+tok = translator = None
+
+
+def load(report=lambda _: None) -> None:
+    global tok, translator
+    report(STAGES[0])
+    import ctranslate2
+    from transformers import AutoTokenizer
+
+    report(STAGES[1])
+    tok = AutoTokenizer.from_pretrained(MODEL)
+    report(STAGES[2])
+    translator = ctranslate2.Translator(MODEL, device="cpu", compute_type="int8", intra_threads=4)
+
+
+def route(text: str) -> tuple[str, str, str]:
+    if m := PREFIX.match(text):
+        if m[1] not in LANGS or m[2] not in LANGS:
+            raise ValueError(f"Unknown language code. Available: {', '.join(LANGS)}")
+        return m[3], LANGS[m[1]], LANGS[m[2]]
+    if ARABIC_SCRIPT.search(text):
+        return text, LANGS["fa"], LANGS["en"]
+    return text, LANGS["en"], LANGS["fa"]
+
+
+def log_sentences(sentences: list[str]) -> None:
+    if LOG:
+        with LOG.open("a", encoding="utf-8") as f:
+            f.writelines(s + "\n" for s in sentences)
+
+
+def translate_many(texts: list[str], src: str, tgt: str) -> list[str]:
+    tok.src_lang = src
+    batch = [tok.convert_ids_to_tokens(tok.encode(t)) for t in texts]
+    results = translator.translate_batch(batch, target_prefix=[[tgt]] * len(batch), beam_size=2, max_decoding_length=512)
+    translated = [tok.decode(tok.convert_tokens_to_ids(r.hypotheses[0][1:])) for r in results]
+    log_sentences(translated)
+    return translated
+
+# ── file translation ───────────────────────────────────────────────────────
+
+SENTENCE = re.compile(r"(?<=[.!?؟])\s+")
+TIMING = re.compile(r"^\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->")
+CHUNK = 16
+
+
+def pick(content: str, src: str | None, tgt: str | None) -> tuple[str, str]:
+    src = src or ("fa" if ARABIC_SCRIPT.search(content) else "en")
+    return src, tgt or ("en" if src == "fa" else "fa")
+
+
+def parse(content: str, srt: bool) -> tuple[list[tuple[str, list[int]]], list[str]]:
+    items: list[tuple[str, list[int]]] = []
+    texts: list[str] = []
+
+    def add(prefix: str, text: str) -> None:
+        sentences = SENTENCE.split(text.strip()) if text.strip() else []
+        items.append((prefix, list(range(len(texts), len(texts) + len(sentences)))))
+        texts.extend(sentences)
+
+    content = content.replace("\r\n", "\n")
+    if srt:
+        for block in re.split(r"\n\s*\n", content.strip()):
+            lines = block.split("\n")
+            head = next((i for i, line in enumerate(lines) if TIMING.match(line)), len(lines) - 1) + 1
+            add("\n".join(lines[:head]) + "\n", " ".join(lines[head:]))
+    else:
+        for line in content.split("\n"):
+            add(line[: len(line) - len(line.lstrip())], line)
+    return items, texts
+
+
+def translate_text(content: str, srt: bool, src: str, tgt: str,
+                   progress: Callable[[int, int], None] = lambda done, total: None) -> str:
+    items, texts = parse(content, srt)
+    out: list[str] = []
+    for i in range(0, len(texts), CHUNK):
+        out += translate_many(texts[i : i + CHUNK], src, tgt)
+        progress(len(out), len(texts))
+    body = [prefix + " ".join(out[i] for i in ids) for prefix, ids in items]
+    return "\n\n".join(body) + "\n" if srt else "\n".join(body)
+
+# ── interactive TUI ────────────────────────────────────────────────────────
+
+RLM = "\u200f"
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+BAR = 32
+HINTS = (
+    "  ·  Enter send · ^N newline · ^J/K scroll · ^R retry · ^Y copy · ^L clear · ^C quit",
+    "  ·  Enter send · ^N newline · ^J/K scroll · ^R retry · ^L clear",
+    "  ·  Enter send · ^N newline · ^L clear",
+    "",
+)
+
+
+class Box(TextArea):
+    class Submitted(Message):
+        pass
+
+    def render_line(self, y: int) -> Strip:
+        strip = super().render_line(y)
+        if not ARABIC_SCRIPT.search(strip.text):
+            return strip
+        segments = list(strip)
+        pad_style = segments[-1].style
+        tail = 0
+        while len(segments) > 1 and not segments[-1].text.strip() and segments[-1].style == pad_style:
+            tail += segments.pop().cell_length
+        cursor = segments.pop() if segments[-1].text == " " and segments[-1].style != pad_style else None
+        return Strip([Segment(" " * tail, pad_style), *([cursor] if cursor else []), *segments])
+
+    async def _on_key(self, event) -> None:
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted())
+        elif event.key == "ctrl+n":
+            event.stop()
+            event.prevent_default()
+            self.insert("\n")
+        else:
+            await super()._on_key(event)
+
+
+class TranslatorApp(App):
+    BINDINGS = [
+        Binding("ctrl+c", "quit", "Quit", priority=True),
+        Binding("ctrl+l", "clear", "Clear"),
+        Binding("ctrl+y", "copy", "Copy"),
+        Binding("ctrl+r", "retry", "Retry"),
+        Binding("ctrl+j", "scroll(3)", "Down", priority=True),
+        Binding("ctrl+k", "scroll(-3)", "Up", priority=True),
+    ]
+    CSS = """
+    Screen { align-horizontal: center; background: black; }
+    #banner, #tagline, #hint, #log, #inputrow { width: 80%; max-width: 100; }
+    #banner { height: auto; margin-top: 1; text-align: center; }
+    #tagline { height: auto; margin-bottom: 1; text-align: center; color: grey; }
+    #hint { height: 1; margin-bottom: 1; text-align: center; color: grey; }
+    #log { height: 1fr; scrollbar-size-vertical: 1; }
+    .row { width: 100%; height: auto; margin-bottom: 1; padding: 0 3; }
+    .right { align-horizontal: right; }
+    .bubble { width: auto; max-width: 75%; height: auto; padding: 0 1; }
+    .user { border: round cyan; color: white; }
+    .bot { border: round dodgerblue; color: white; }
+    #inputrow { height: auto; min-height: 3; max-height: 10; margin-bottom: 1; border: solid dodgerblue; }
+    #input { width: 1fr; height: auto; min-height: 1; max-height: 8; padding: 0 1; border: none; background: black; }
+    #input:focus { background: black; }
+    #inputrow { background: black; }
+    #input > .text-area--cursor-line { background: black; }
+    #input > .text-area--gutter { background: black; }
+    #spin { width: 2; height: 1; }
+    #input:focus { border: none; }
+    #inputrow:focus-within { border: solid cyan; }
+    #status { dock: bottom; width: 100%; max-width: 100%; height: 1; padding: 0 1; background: #0b3d5c; }
+    .compact #banner, .compact #tagline { display: none; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.frame = 0
+        self.t0 = time.monotonic()
+        self.state, self.colour, self.busy = "Starting", "yellow", True
+        self.stage, self.progress, self.loaded = -1, 0.02, False
+        self.note = Text()
+        self.count, self.last_time, self.last_result = 0, 0.0, ""
+        self.kbd, self.last_request, self.last_row = "", None, None
+        self.phase = 0.0
+
+    def compose(self) -> ComposeResult:
+        yield Static(logo(0), id="banner")
+        yield Static("◆ Offline Translation", id="tagline")
+        yield Static(id="hint")
+        yield VerticalScroll(id="log")
+        yield Horizontal(
+            Box(id="input", placeholder="Type text to translate...", disabled=True),
+            Static(id="spin"),
+            id="inputrow",
+        )
+        yield Static(id="status")
+
+    def on_mount(self) -> None:
+        self.animation_level = "none"
+        self.set_interval(0.1, self.tick)
+        self.set_interval(1, self.poll_layout)
+        self.set_interval(1 / 30, self.animate_banner)
+        self.call_after_refresh(self.boot)
+
+    def on_resize(self, event: Resize) -> None:
+        self.screen.set_class(event.size.height < 30, "compact")
+
+    def tick(self) -> None:
+        self.frame += 1
+        if not self.loaded:
+            end = (self.stage + 1) / len(STAGES) if self.stage >= 0 else 0.05
+            self.progress += max(0.0, end - 0.03 - self.progress) * 0.03
+        self.query_one("#hint", Static).update(self.hint())
+        spin = Text(SPINNER[self.frame % len(SPINNER)], "cyan") if self.loaded and self.busy else Text()
+        self.query_one("#spin", Static).update(spin)
+        self.render_status()
+
+    def animate_banner(self) -> None:
+        self.phase += 1 / 3
+        self.query_one("#banner", Static).update(logo(self.phase))
+
+    def poll_layout(self) -> None:
+        for key in ("mru-sources", "sources"):
+            try:
+                out = subprocess.run(["gsettings", "get", "org.gnome.desktop.input-sources", key],
+                                     capture_output=True, text=True, timeout=1).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                return
+            if m := re.search(r"'xkb', '([^']+)'", out):
+                self.kbd = m[1].upper()
+                return
+
+    def hint(self) -> Text:
+        f = self.frame
+        if not self.loaded:
+            done = int(self.progress * BAR)
+            bar = Text()
+            for i in range(BAR):
+                bar.append("━" if i < done else "─", shade(i * 0.25 - f * 0.2) if i < done else "grey30")
+            return Text.assemble(bar, f"  {self.progress:>4.0%}  {self.state}{'.' * (f // 3 % 4):<3}",
+                                 (f"  {time.monotonic() - self.t0:.0f}s", "grey50"))
+        return self.note
+
+    def render_status(self) -> None:
+        f = self.frame
+        status = self.query_one("#status", Static)
+        icon = SPINNER[f % len(SPINNER)] if self.busy else "●"
+        icon_style = self.colour if self.busy or (f // 5) % 2 == 0 else "grey35"
+        right = Text((f"⌨ {self.kbd}  ·  " if self.kbd else "") + f"{self.count} translated  ·  " + (f"{self.last_time:.1f}s  ·  " if self.last_time else "")
+                     + time.strftime("%H:%M:%S"), "grey62")
+        for hints in HINTS:
+            left = Text.assemble(("◆ ", shade(-f * 0.2)), ("TRANSLATOR  ", "bold cyan"),
+                                 (icon, icon_style), (f" {self.state}", self.colour), (hints, "grey62"))
+            pad = status.size.width - left.cell_len - right.cell_len
+            if pad >= 2:
+                break
+        status.update(Text.assemble(left, " " * max(pad, 1), right))
+
+    def set_state(self, state: str, colour: str, busy: bool) -> None:
+        self.state, self.colour, self.busy = state, colour, busy
+
+    def say(self, message: str | Text) -> None:
+        self.note = message if isinstance(message, Text) else Text(message)
+
+    def loading(self, stage: str) -> None:
+        self.stage = STAGES.index(stage)
+        self.progress = max(self.progress, self.stage / len(STAGES))
+        self.state = stage
+
+    def ready(self) -> None:
+        self.loaded, self.progress = True, 1.0
+        self.set_state("Ready", "green", False)
+        self.say("Model loaded. Enter sends, Ctrl+Y copies, Ctrl+L clears.")
+        box = self.query_one("#input", Box)
+        box.disabled = False
+        box.focus()
+
+    def bubble(self, text: str, classes: str) -> Static:
+        if not ARABIC_SCRIPT.search(text):
+            return Static(Text(text), classes=classes)
+        width = max(20, int((self.query_one("#log").size.width - 7) * 0.75) - 4)
+        lines = [line for par in text.split("\n") for line in textwrap.wrap(par, width) or [""]]
+        return Static(Text("\n".join(f"{RLM}{line}{RLM}" for line in lines), justify="right"), classes=classes)
+
+    def add_message(self, text: str, kind: str) -> Horizontal:
+        log = self.query_one("#log", VerticalScroll)
+        row = Horizontal(self.bubble(text, f"bubble {kind}"), classes="row right" if kind == "user" else "row")
+        log.mount(row)
+        log.call_after_refresh(log.scroll_end, animate=False)
+        return row
+
+    def add_reply(self, result: str, took: float) -> None:
+        self.count, self.last_time, self.last_result = self.count + 1, took, result
+        self.last_row = self.add_message(result, "bot")
+        self.say("")
+
+    def action_scroll(self, lines: int) -> None:
+        self.query_one("#log", VerticalScroll).scroll_relative(y=lines, animate=False)
+
+    def action_retry(self) -> None:
+        if self.busy or not self.last_request:
+            return
+        if self.last_row:
+            self.last_row.remove()
+            self.last_row = None
+        self.translate(*self.last_request)
+
+    def action_clear(self) -> None:
+        self.query_one("#log", VerticalScroll).remove_children()
+
+    def action_copy(self) -> None:
+        if self.last_result:
+            self.copy_to_clipboard(self.last_result)
+            self.say("Copied last translation.")
+
+    @work(thread=True)
+    def boot(self) -> None:
+        load(lambda stage: self.call_from_thread(self.loading, stage))
+        self.call_from_thread(self.ready)
+
+    @on(Box.Submitted)
+    def submit(self) -> None:
+        box = self.query_one("#input", Box)
+        if raw := box.text.strip():
+            box.clear()
+            try:
+                text, src, tgt = route(raw)
+            except ValueError as e:
+                self.say(Text(str(e), "red"))
+                return
+            self.add_message(text, "user")
+            self.last_request = (text, src, tgt)
+            self.translate(text, src, tgt)
+
+    @work(thread=True, exclusive=True)
+    def translate(self, text: str, src: str, tgt: str) -> None:
+        self.call_from_thread(self.set_state, "Translating", "yellow", True)
+        start = time.monotonic()
+        result = translate_text(text, False, src, tgt)
+        self.call_from_thread(self.add_reply, result, time.monotonic() - start)
+        self.call_from_thread(self.set_state, "Ready", "green", False)
+
+# ── help screen ────────────────────────────────────────────────────────────
+
+EXAMPLES = """examples:
+  %(prog)s                                 interactive TUI
+  %(prog)s -i movie.srt -t fa              writes movie.fa.srt
+  %(prog)s -i notes.txt -o out.txt -s en -t tk
+  %(prog)s --list-models                   models, sizes and install state
+  echo "hello" | %(prog)s -t tk            stdin to stdout, no TUI
+  cat movie.srt | %(prog)s --srt -o -      SRT from stdin to stdout"""
+
+
+def usage(action: argparse.Action) -> str:
+    names = ", ".join(action.option_strings)
+    if action.nargs == 0:
+        return names
+    value = action.metavar or ("{" + ",".join(action.choices) + "}" if action.choices else action.dest.upper())
+    return f"{names} {value}"
+
+
+def options_table(parser: argparse.ArgumentParser) -> Table:
+    table = Table.grid(padding=(0, 2), expand=True)
+    table.add_column(style="cyan", no_wrap=True)
+    table.add_column()
+    for action in parser._actions:
+        table.add_row(usage(action), action.help % vars(action))
+    return table
+
+
+def model_table() -> Table:
+    table = Table.grid(padding=(0, 2))
+    for key, (path, _) in MODELS.items():
+        ok = installed(path)
+        table.add_row(Text(key, "cyan"), Text("● installed" if ok else "○ not installed", "green" if ok else "grey50"),
+                      Text(path, "grey62"))
+    table.add_row("", Text("sizes: run --list-models", "grey50"), "")
+    return table
+
+
+def examples_table(parser: argparse.ArgumentParser) -> Table:
+    table = Table.grid(padding=(0, 2))
+    for line in (parser.epilog % {"prog": parser.prog}).splitlines()[1:]:
+        command, *note = re.split(r"\s{2,}", line.strip(), maxsplit=1)
+        table.add_row(Text(command, "bright_white"), Text(" ".join(note), "grey62"))
+    return table
+
+
+class HelpApp(App):
+    BINDINGS = [
+        Binding("escape,q,enter,ctrl+c", "quit", "Close", priority=True),
+        Binding("j", "scroll(1)", "Down"),
+        Binding("k", "scroll(-1)", "Up"),
+        Binding("space,f", "page(1)", "Page down"),
+        Binding("b", "page(-1)", "Page up"),
+        Binding("d", "page(0.5)", "Half page down"),
+        Binding("u", "page(-0.5)", "Half page up"),
+        Binding("g", "top", "Top"),
+        Binding("G", "bottom", "Bottom"),
+    ]
+    CSS = """
+    Screen { align-horizontal: center; background: black; }
+    #banner, #tagline, #body { width: 80%; max-width: 100; }
+    #banner { height: auto; margin-top: 1; text-align: center; }
+    #tagline { height: auto; margin-bottom: 1; text-align: center; color: grey; }
+    #body { height: 1fr; scrollbar-size-vertical: 1; }
+    .panel { width: 100%; height: auto; margin-bottom: 1; padding: 0 1; border: solid dodgerblue; border-title-color: cyan; }
+    #status { dock: bottom; width: 100%; height: 1; padding: 0 1; background: #0b3d5c; }
+    .compact #banner, .compact #tagline { display: none; }
+    """
+
+    def __init__(self, parser: argparse.ArgumentParser) -> None:
+        super().__init__()
+        self.parser = parser
+        self.frame = 0
+
+    def compose(self) -> ComposeResult:
+        yield Static(logo(0), id="banner")
+        yield Static("◆ Offline Translation · Help", id="tagline")
+        with VerticalScroll(id="body"):
+            for title, content in (("OPTIONS", options_table(self.parser)), ("MODELS", model_table()),
+                                   ("EXAMPLES", examples_table(self.parser))):
+                panel = Static(content, classes="panel")
+                panel.border_title = title
+                yield panel
+        yield Static(id="status")
+
+    def on_mount(self) -> None:
+        self.animation_level = "none"
+        self.query_one("#body").focus()
+        self.tick()
+        self.set_interval(0.1, self.tick)
+
+    def on_resize(self, event: Resize) -> None:
+        self.screen.set_class(event.size.height < 30, "compact")
+
+    def action_scroll(self, lines: int) -> None:
+        self.query_one("#body").scroll_relative(y=lines, animate=False)
+
+    def action_page(self, pages: float) -> None:
+        body = self.query_one("#body")
+        body.scroll_relative(y=int(body.size.height * pages), animate=False)
+
+    def action_top(self) -> None:
+        self.query_one("#body").scroll_home(animate=False)
+
+    def action_bottom(self) -> None:
+        self.query_one("#body").scroll_end(animate=False)
+
+    def tick(self) -> None:
+        self.frame += 1
+        f = self.frame
+        self.query_one("#banner", Static).update(logo(f))
+        status = self.query_one("#status", Static)
+        left = Text.assemble(("◆ ", shade(-f * 0.2)), ("TRANSLATOR  ", "bold cyan"),
+                             ("●" if (f // 5) % 2 == 0 else "○", "green"), (" Help", "green"),
+                             ("  ·  j/k ↑↓ scroll  ·  Space/b page  ·  g/G top/bottom  ·  Esc/q close", "grey62"))
+        right = Text(time.strftime("%H:%M:%S"), "grey62")
+        status.update(Text.assemble(left, " " * max(status.size.width - left.cell_len - right.cell_len, 1), right))
+
+# ── command line ───────────────────────────────────────────────────────────
+
+
+def build() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Offline NLLB translator: interactive TUI, or file translation (.srt, .txt, any text file).",
+        epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+    )
+    p.add_argument("-h", "--help", action="store_true", help="show this help screen and exit")
+    p.add_argument("-i", "--input", metavar="FILE", help="translate this file instead of opening the TUI")
+    p.add_argument("-o", "--output", metavar="FILE", help="output file, - for stdout (default: <input>.<tgt>.<ext>)")
+    p.add_argument("-s", "--src", choices=LANGS, help="source language (default: auto-detect en/fa)")
+    p.add_argument("-t", "--tgt", choices=LANGS, help="target language (default: en<->fa)")
+    p.add_argument("-m", "--model", choices=MODELS, default="3.3b", help="model (default: %(default)s)")
+    p.add_argument("-y", "--yes", action="store_true", help="download a missing model without asking")
+    p.add_argument("-l", "--log", metavar="FILE", help="append every translated sentence to this file")
+    p.add_argument("--list-models", action="store_true", help="list models with sizes and exit")
+    p.add_argument("--srt", action="store_true", help="treat input as SRT (automatic for .srt files)")
+    return p
+
+
+def check(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.src and args.src == args.tgt:
+        p.error("source and target language are the same")
+    if args.input and not Path(args.input).is_file():
+        p.error(f"input file not found: {args.input}")
+    if args.log and args.input and Path(args.log).expanduser().resolve() == Path(args.input).resolve():
+        p.error("log file would overwrite the input file")
+
+
+def run(args: argparse.Namespace) -> None:
+    path = Path(args.input) if args.input else None
+    content = path.read_text(encoding="utf-8-sig") if path else sys.stdin.read()
+    if not content.strip():
+        sys.exit("No input.")
+    src, tgt = pick(content, args.src, args.tgt)
+    to_stdout = args.output == "-" or not (path or args.output)
+    out = None if to_stdout else Path(args.output) if args.output else path.with_suffix(f".{tgt}{path.suffix}")
+    if out and path and out.resolve() == path.resolve():
+        sys.exit("Output would overwrite the input file.")
+    print(f"{path or 'stdin'} → {out or 'stdout'}  [{src} → {tgt}]", file=sys.stderr)
+    load(lambda stage: print(f"{stage}...", file=sys.stderr))
+    t0 = time.monotonic()
+
+    def progress(done: int, total: int) -> None:
+        n = 30 * done // total
+        print(f"\r{'█' * n}{'░' * (30 - n)} {done}/{total}  {time.monotonic() - t0:.0f}s",
+              end="", file=sys.stderr, flush=True)
+
+    result = translate_text(content, args.srt or (path is not None and path.suffix.lower() == ".srt"),
+                            LANGS[src], LANGS[tgt], progress)
+    print(file=sys.stderr)
+    if out:
+        out.write_text(result, encoding="utf-8")
+        print(f"Saved {out}", file=sys.stderr)
+    else:
+        sys.stdout.write(result)
+
+
+def main() -> None:
+    global MODEL, LOG
+    parser = build()
+    args = parser.parse_args()
+    if args.help:
+        if sys.stdout.isatty():
+            HelpApp(parser).run()
+        else:
+            parser.print_help()
+        return
+    check(parser, args)
+    if args.list_models:
+        show_models()
+        return
+    MODEL = ensure_model(args.model, args.yes)
+    LOG = Path(args.log).expanduser() if args.log else None
+    if LOG:
+        LOG.write_text("", encoding="utf-8")
+    if args.input or not sys.stdin.isatty():
+        run(args)
+    else:
+        TranslatorApp().run()
+
+
+if __name__ == "__main__":
+    main()
