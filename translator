@@ -2,15 +2,21 @@
 import argparse
 import colorsys
 import importlib.util
+import json
 import math
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
+import urllib.request
 from collections.abc import Callable
+from fnmatch import fnmatch
 from pathlib import Path
 
 os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
@@ -21,6 +27,7 @@ DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
 HOME = Path(os.environ.get("TRANSLATOR_HOME") or DATA / "translator")
 MODELS_DIR = HOME / "models"
 VENV = HOME / "venv"
+SIZES = HOME / "sizes.json"
 
 # ── environment bootstrap ──────────────────────────────────────────────────
 
@@ -57,6 +64,7 @@ def ensure_env() -> None:
 
 ensure_env()
 
+from rich.console import Group
 from rich.segment import Segment
 from rich.table import Table
 from rich.text import Text
@@ -87,8 +95,12 @@ def human(size: int | None) -> str:
     return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
 
 
+def partial(path: str) -> bool:
+    return any(Path(path).rglob("*.aria2"))
+
+
 def installed(path: str) -> bool:
-    return (Path(path) / "model.bin").exists()
+    return (Path(path) / "model.bin").exists() and not partial(path)
 
 
 def local_size(path: str) -> int:
@@ -99,7 +111,7 @@ def remote_size(repo: str) -> int | None:
     try:
         from huggingface_hub import HfApi
 
-        return sum(f.size or 0 for f in HfApi().model_info(repo, files_metadata=True).siblings)
+        return sum(f.size or 0 for f in HfApi().model_info(repo, files_metadata=True, timeout=10).siblings)
     except Exception:
         return None
 
@@ -264,10 +276,19 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 BAR = 32
 HINTS = (
     "  ·  Enter send · ^N newline · ^J/K scroll · ^R retry · ^Y copy · ^L clear · ^C quit",
-    "  ·  Enter send · ^N newline · ^J/K scroll · ^R retry · ^L clear",
-    "  ·  Enter send · ^N newline · ^L clear",
-    "",
+    "  ·  Enter send · ^N newline · ^R retry · ^Y copy · ^L clear",
+    "  ·  Enter send · ^Y copy · ^L clear",
+    "  ·  ^Y copy",
 )
+CLIPBOARDS = (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"])
+
+
+def copy_text(text: str) -> None:
+    for command in CLIPBOARDS:
+        if shutil.which(command[0]):
+            subprocess.run(command, input=text.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=2, check=False)
+            return
 
 
 class Box(TextArea):
@@ -303,7 +324,7 @@ class TranslatorApp(App):
     BINDINGS = [
         Binding("ctrl+c", "quit", "Quit", priority=True),
         Binding("ctrl+l", "clear", "Clear"),
-        Binding("ctrl+y", "copy", "Copy"),
+        Binding("ctrl+y", "copy", "Copy", priority=True),
         Binding("ctrl+r", "retry", "Retry"),
         Binding("ctrl+j", "scroll(3)", "Down", priority=True),
         Binding("ctrl+k", "scroll(-3)", "Up", priority=True),
@@ -311,7 +332,7 @@ class TranslatorApp(App):
     CSS = """
     Screen { align-horizontal: center; background: black; }
     #banner, #tagline, #hint, #log, #inputrow { width: 80%; max-width: 100; }
-    #banner { height: auto; margin-top: 1; text-align: center; }
+    #banner { width: 100%; height: auto; margin-top: 1; text-align: center; }
     #tagline { height: auto; margin-bottom: 1; text-align: center; color: grey; }
     #hint { height: 1; margin-bottom: 1; text-align: center; color: grey; }
     #log { height: 1fr; scrollbar-size-vertical: 1; }
@@ -331,6 +352,7 @@ class TranslatorApp(App):
     #inputrow:focus-within { border: solid cyan; }
     #status { dock: bottom; width: 100%; max-width: 100%; height: 1; padding: 0 1; background: #0b3d5c; }
     .compact #banner, .compact #tagline { display: none; }
+    .narrow #banner { display: none; }
     """
 
     def __init__(self) -> None:
@@ -365,6 +387,7 @@ class TranslatorApp(App):
 
     def on_resize(self, event: Resize) -> None:
         self.screen.set_class(event.size.height < 30, "compact")
+        self.screen.set_class(event.size.width < 86, "narrow")
 
     def tick(self) -> None:
         self.frame += 1
@@ -472,6 +495,7 @@ class TranslatorApp(App):
     def action_copy(self) -> None:
         if self.last_result:
             self.copy_to_clipboard(self.last_result)
+            copy_text(self.last_result)
             self.say("Copied last translation.")
 
     @work(thread=True)
@@ -508,6 +532,7 @@ EXAMPLES = """examples:
   %(prog)s -i movie.srt -t fa              writes movie.fa.srt
   %(prog)s -i notes.txt -o out.txt -s en -t tk
   %(prog)s --list-models                   models, sizes and install state
+  %(prog)s --manage                        download or delete models
   echo "hello" | %(prog)s -t tk            stdin to stdout, no TUI
   cat movie.srt | %(prog)s --srt -o -      SRT from stdin to stdout"""
 
@@ -562,12 +587,13 @@ class HelpApp(App):
     CSS = """
     Screen { align-horizontal: center; background: black; }
     #banner, #tagline, #body { width: 80%; max-width: 100; }
-    #banner { height: auto; margin-top: 1; text-align: center; }
+    #banner { width: 100%; height: auto; margin-top: 1; text-align: center; }
     #tagline { height: auto; margin-bottom: 1; text-align: center; color: grey; }
     #body { height: 1fr; scrollbar-size-vertical: 1; }
     .panel { width: 100%; height: auto; margin-bottom: 1; padding: 0 1; border: solid dodgerblue; border-title-color: cyan; }
     #status { dock: bottom; width: 100%; height: 1; padding: 0 1; background: #0b3d5c; }
     .compact #banner, .compact #tagline { display: none; }
+    .narrow #banner { display: none; }
     """
 
     def __init__(self, parser: argparse.ArgumentParser) -> None:
@@ -594,6 +620,7 @@ class HelpApp(App):
 
     def on_resize(self, event: Resize) -> None:
         self.screen.set_class(event.size.height < 30, "compact")
+        self.screen.set_class(event.size.width < 86, "narrow")
 
     def action_scroll(self, lines: int) -> None:
         self.query_one("#body").scroll_relative(y=lines, animate=False)
@@ -619,6 +646,319 @@ class HelpApp(App):
         right = Text(time.strftime("%H:%M:%S"), "grey62")
         status.update(Text.assemble(left, " " * max(status.size.width - left.cell_len - right.cell_len, 1), right))
 
+# ── model manager ──────────────────────────────────────────────────────────
+
+HF_URL = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/") + "/{}/resolve/main/{}"
+ARIA2 = ["aria2c", "-c", "-x8", "-s8", "-k1M", "--file-allocation=none", "--allow-overwrite=false",
+         "--auto-file-renaming=false", "--max-tries=0", "--max-file-not-found=5", "--retry-wait=3",
+         "--connect-timeout=10", "--timeout=20", "--auto-save-interval=5", "--quiet", "--enable-rpc"]
+JOB_KEYS = ["status", "completedLength", "downloadSpeed", "errorMessage"]
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def cached_sizes() -> dict[str, int | None]:
+    try:
+        return json.loads(SIZES.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def retry(call: Callable, tries: int = 4):
+    for attempt in range(tries):
+        try:
+            return call()
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(1 + attempt)
+
+
+def downloaded(path: str) -> int:
+    return sum(f.stat().st_blocks * 512 for f in Path(path).rglob("*") if f.is_file() and f.suffix != ".aria2")
+
+
+def remote_files(repo: str, patterns: list[str] | None = None) -> list[tuple[str, str, int]]:
+    from huggingface_hub import HfApi
+
+    siblings = retry(lambda: HfApi().model_info(repo, files_metadata=True, timeout=10).siblings)
+    return [
+        (HF_URL.format(repo, f.rfilename), f.rfilename, f.size or 0)
+        for f in siblings
+        if not f.rfilename.startswith(".") and (patterns is None or any(fnmatch(f.rfilename, p) for p in patterns))
+    ]
+
+
+def plan(key: str) -> list[tuple[str, str, int]]:
+    files = remote_files(MODELS[key][1])
+    if not any(name == "tokenizer.json" for _, name, _ in files):
+        files += remote_files(TOKENIZER_REPO, TOKENIZER_PATTERNS)
+    return files
+
+
+def bar(fraction: float, width: int, frame: int) -> Text:
+    done = int(fraction * width)
+    text = Text()
+    for i in range(width):
+        text.append("━" if i < done else "─", shade(i * 0.25 - frame * 0.2) if i < done else "grey30")
+    return text
+
+
+def clock(seconds: float | None) -> str:
+    if seconds is None:
+        return "--:--"
+    minutes, sec = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{sec:02d}" if hours else f"{minutes:02d}:{sec:02d}"
+
+
+class Aria2:
+    def __init__(self) -> None:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.url, self.secret = f"http://127.0.0.1:{port}/jsonrpc", secrets.token_hex(8)
+        self.proc = subprocess.Popen([*ARIA2, f"--stop-with-process={os.getpid()}", f"--rpc-listen-port={port}",
+                                      f"--rpc-secret={self.secret}"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def call(self, method: str, *params):
+        body = json.dumps({"jsonrpc": "2.0", "id": "t", "method": f"aria2.{method}",
+                           "params": [f"token:{self.secret}", *params]}).encode()
+        request = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
+        with DIRECT.open(request, timeout=3) as response:
+            reply = json.load(response)
+        if "error" in reply:
+            raise RuntimeError(reply["error"]["message"])
+        return reply["result"]
+
+    def wait(self) -> None:
+        for _ in range(50):
+            if self.proc.poll() is not None:
+                raise OSError("aria2c exited unexpectedly.")
+            try:
+                self.call("getVersion")
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise OSError("aria2c did not start.")
+
+    def jobs(self) -> list[dict]:
+        return [*self.call("tellActive", JOB_KEYS), *self.call("tellWaiting", 0, 1000, JOB_KEYS),
+                *self.call("tellStopped", 0, 1000, JOB_KEYS)]
+
+    def close(self) -> None:
+        try:
+            self.call("forceShutdown")
+        except Exception:
+            self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+class ModelsApp(App):
+    BINDINGS = [
+        Binding("q,ctrl+c", "quit", "Quit", priority=True),
+        Binding("j,down", "move(1)", "Down"),
+        Binding("k,up", "move(-1)", "Up"),
+        Binding("enter,d", "download", "Download"),
+        Binding("x", "delete", "Delete"),
+        Binding("c", "stop", "Stop"),
+        Binding("y", "answer(True)", "Yes"),
+        Binding("n,escape", "answer(False)", "No"),
+    ]
+    CSS = HelpApp.CSS + "\n.compact #banner { display: block; }\n.narrow #banner { display: none; }\n"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.frame, self.cursor = 0, 0
+        self.sizes: dict[str, int | None] = cached_sizes()
+        self.info: dict[str, tuple[str, int]] = {}
+        self.active = self.aria = self.confirm = self.eta = None
+        self.fraction = self.speed = 0.0
+        self.halt = False
+        self.note = Text()
+
+    @property
+    def selected(self) -> str:
+        return list(MODELS)[self.cursor]
+
+    def compose(self) -> ComposeResult:
+        yield Static(logo(0), id="banner")
+        yield Static("◆ Offline Translation · Models", id="tagline")
+        with VerticalScroll(id="body"):
+            panel = Static(id="models", classes="panel")
+            panel.border_title = "MODELS"
+            yield panel
+        yield Static(id="status")
+
+    def on_mount(self) -> None:
+        self.animation_level = "none"
+        self.scan()
+        self.set_interval(0.1, self.tick)
+        threading.Thread(target=self.fetch_sizes, daemon=True).start()
+
+    def on_resize(self, event: Resize) -> None:
+        self.screen.set_class(event.size.height < 30, "compact")
+        self.screen.set_class(event.size.width < 86, "narrow")
+
+    def fetch_sizes(self) -> None:
+        for key, (_, repo) in MODELS.items():
+            if not self.sizes.get(key):
+                self.sizes[key] = next(filter(None, (remote_size(repo) for _ in range(3))), None)
+                SIZES.write_text(json.dumps({k: v for k, v in self.sizes.items() if v}), encoding="utf-8")
+
+    def scan(self) -> None:
+        info = {}
+        for key, (path, _) in MODELS.items():
+            if installed(path):
+                info[key] = ("installed", local_size(path))
+            elif partial(path):
+                info[key] = ("partial", downloaded(path))
+            else:
+                info[key] = ("none", 0)
+        self.info = info
+
+    def say(self, message: str, colour: str = "grey62") -> None:
+        self.note = Text(message, colour)
+
+    def table(self) -> Group:
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column()
+        grid.add_column()
+        grid.add_column(min_width=46)
+        grid.add_column(justify="right")
+        for i, key in enumerate(MODELS):
+            kind, size = self.info.get(key, ("none", 0))
+            total = self.sizes.get(key)
+            if key == self.active:
+                state = Text.assemble(("⬇ ", "yellow"), bar(self.fraction, 16, self.frame),
+                                      f" {self.fraction:>4.0%}  {self.speed / 1e6:.1f} MB/s  ETA {clock(self.eta)}")
+            elif kind == "installed":
+                state = Text("● installed", "green")
+            elif kind == "partial":
+                state = Text(f"◐ partial {min(size / total, 1):.0%}" if total else "◐ partial", "yellow")
+            else:
+                state = Text("○ not installed", "grey50")
+            shown = size if kind == "installed" else total
+            grid.add_row(Text("▶" if i == self.cursor else " ", "cyan"),
+                         Text(key, "bold cyan" if i == self.cursor else "cyan"), state,
+                         Text(human(shown) if key in self.sizes or kind == "installed" else "…", "grey62"))
+        note = (Text(f"Delete {self.confirm} and its files? (y/n)", "red") if self.confirm
+                else self.note or Text(MODELS[self.selected][0], "grey62"))
+        return Group(grid, Text(), note)
+
+    def tick(self) -> None:
+        self.frame += 1
+        f = self.frame
+        if f % 10 == 0:
+            self.scan()
+        self.query_one("#banner", Static).update(logo(f))
+        self.query_one("#models", Static).update(self.table())
+        busy = self.active is not None
+        status = self.query_one("#status", Static)
+        left = Text.assemble(("◆ ", shade(-f * 0.2)), ("TRANSLATOR  ", "bold cyan"),
+                             (SPINNER[f % len(SPINNER)] if busy else "●", "yellow" if busy else "green"),
+                             (" Downloading" if busy else " Models", "yellow" if busy else "green"),
+                             ("  ·  j/k select · Enter download · x delete · c stop · q quit", "grey62"))
+        right = Text(time.strftime("%H:%M:%S"), "grey62")
+        status.update(Text.assemble(left, " " * max(status.size.width - left.cell_len - right.cell_len, 1), right))
+
+    def action_move(self, step: int) -> None:
+        self.cursor = (self.cursor + step) % len(MODELS)
+        self.confirm, self.note = None, Text()
+
+    def action_download(self) -> None:
+        key = self.selected
+        if self.active:
+            self.say("A download is already running. Press c to stop it.", "yellow")
+        elif installed(MODELS[key][0]):
+            self.say(f"{key} is already installed.", "green")
+        elif not shutil.which("aria2c"):
+            self.say("aria2c not found. Install it: sudo apt install aria2", "red")
+        else:
+            self.active, self.fraction, self.speed, self.eta, self.halt = key, 0.0, 0.0, None, False
+            self.say("Fetching file list...", "yellow")
+            threading.Thread(target=self.download, args=(key,), daemon=True).start()
+
+    def action_delete(self) -> None:
+        key = self.selected
+        if key == self.active:
+            self.say("Stop the download first (c).", "yellow")
+        elif Path(MODELS[key][0]).exists():
+            self.confirm = key
+        else:
+            self.say(f"{key} is not installed.")
+
+    def action_answer(self, yes: bool) -> None:
+        key, self.confirm = self.confirm, None
+        if key and yes:
+            shutil.rmtree(MODELS[key][0], ignore_errors=True)
+            self.scan()
+            self.say(f"Deleted {key}.", "green")
+
+    def action_stop(self) -> None:
+        if self.active:
+            self.halt = True
+            self.say("Stopping...", "yellow")
+
+    def action_quit(self) -> None:
+        self.halt = True
+        if aria := self.aria:
+            aria.close()
+        self.exit()
+
+    def download(self, key: str) -> None:
+        path, aria = MODELS[key][0], None
+        try:
+            files = plan(key)
+            total = sum(size for *_, size in files)
+            Path(path).mkdir(parents=True, exist_ok=True)
+            pending, skipped = [], 0
+            for url, name, size in files:
+                target = Path(path) / name
+                if target.exists() and not Path(f"{target}.aria2").exists():
+                    if not size or target.stat().st_size == size:
+                        skipped += size
+                        continue
+                    target.unlink()
+                pending.append((url, name))
+            need = max(total - downloaded(path), 0)
+            if shutil.disk_usage(path).free < need * 1.1:
+                raise OSError(f"Not enough free disk space for {human(need)}.")
+            aria = self.aria = Aria2()
+            aria.wait()
+            for url, name in pending:
+                aria.call("addUri", [url], {"dir": path, "out": name})
+            self.note = Text()
+            last, mark = None, time.monotonic()
+            while aria.proc.poll() is None and not self.halt:
+                try:
+                    jobs = aria.jobs()
+                except OSError:
+                    break
+                if error := next((j["errorMessage"] for j in jobs if j["status"] == "error"), None):
+                    raise OSError(error)
+                done = skipped + sum(int(j["completedLength"]) for j in jobs)
+                now = time.monotonic()
+                if last is not None:
+                    self.speed += 0.3 * ((done - last) / (now - mark) - self.speed)
+                last, mark = done, now
+                self.fraction = min(done / total, 1.0) if total else 0.0
+                self.eta = (total - done) / self.speed if self.speed > 1e4 else None
+                if all(j["status"] == "complete" for j in jobs):
+                    break
+                time.sleep(0.5)
+            ok = installed(path)
+            self.say(f"{key} installed." if ok else "Interrupted. Press Enter to resume.", "green" if ok else "yellow")
+        except Exception as e:
+            self.say(f"Failed: {e}", "red")
+        finally:
+            if aria:
+                aria.close()
+            self.active = self.aria = None
+
 # ── command line ───────────────────────────────────────────────────────────
 
 
@@ -638,6 +978,8 @@ def build() -> argparse.ArgumentParser:
     p.add_argument("-y", "--yes", action="store_true", help="download a missing model without asking")
     p.add_argument("-l", "--log", metavar="FILE", help="append every translated sentence to this file")
     p.add_argument("--list-models", action="store_true", help="list models with sizes and exit")
+    p.add_argument("-M", "--manage", action="store_true",
+                   help="interactively download (resumable, via aria2) or delete models")
     p.add_argument("--srt", action="store_true", help="treat input as SRT (automatic for .srt files)")
     return p
 
@@ -693,6 +1035,9 @@ def main() -> None:
     check(parser, args)
     if args.list_models:
         show_models()
+        return
+    if args.manage:
+        ModelsApp().run()
         return
     MODEL = ensure_model(args.model, args.yes)
     LOG = Path(args.log).expanduser() if args.log else None

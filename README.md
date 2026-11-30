@@ -16,6 +16,7 @@ Use it as a polished terminal chat UI, or as a command-line tool for text and su
 - Pipe-friendly: stdin to stdout, no TUI
 - Self-bootstrapping: creates its own virtualenv and installs dependencies on first run
 - Three model sizes, downloaded on demand with size and disk-space checks
+- Built-in fullscreen model manager: resumable downloads (aria2) and deletion
 
 ## Languages
 
@@ -38,6 +39,7 @@ ln -s "$PWD/translator" ~/.local/bin/translator
 ```
 
 Requirements: Linux, Python 3.12 (or [`uv`](https://github.com/astral-sh/uv), which is used automatically when available).
+The model manager needs [`aria2`](https://aria2.github.io/) (`sudo apt install aria2`).
 The first run creates the environment and offers to download the model.
 
 ## Usage
@@ -47,6 +49,7 @@ translator                                   # interactive TUI
 translator -i movie.srt -t fa                # writes movie.fa.srt
 translator -i notes.txt -o out.txt -s en -t tk
 translator --list-models                     # models, sizes, install state
+translator --manage                          # download or delete models (TUI)
 echo "hello" | translator -t tk              # stdin to stdout
 cat movie.srt | translator --srt -o -        # SRT from stdin to stdout
 translator -h                                # full help screen
@@ -64,6 +67,7 @@ translator -h                                # full help screen
 | `-l, --log FILE` | Append every translated sentence to a file |
 | `--srt` | Treat input as SRT (automatic for `.srt` files) |
 | `--list-models` | List models with sizes and exit |
+| `-M, --manage` | Interactive model manager: download (resumable) or delete |
 
 ### TUI shortcuts
 
